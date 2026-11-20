@@ -15,3 +15,5 @@ llama-index-embeddings-cohere
 qdrant-client
 PyMuPDF
 litellm
+tiktoken
+ddgs

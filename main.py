@@ -8,7 +8,16 @@ from threading import Thread
 
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
+
+from conversation_memory import (
+    SessionStore,
+    HISTORY_TOKEN_BUDGET,
+    TURN_TOKEN_CAP,
+    build_history_prompt,
+    trim_history,
+    validate_session_id,
+)
 
 from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -29,6 +38,9 @@ class ResearchHistory(Base):
 
 Base.metadata.create_all(bind=engine)
 os.makedirs("temp_uploads", exist_ok=True)
+
+# Per-session conversation memory (same SQLite file, separate table).
+memory_store = SessionStore(db_path="./research_history.db")
 
 # --- INSTANT FASTAPI BOOT ---
 # Because there are no heavy AI imports at the top level, 
@@ -61,22 +73,68 @@ def get_history():
     db.close()
     return [{"id": r.id, "topic": r.topic, "result": r.result, "created_at": r.created_at} for r in history_records]
 
+@app.get("/api/sessions/{session_id}")
+def get_session(session_id: str):
+    try:
+        validate_session_id(session_id)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"session_id": session_id, "turns": memory_store.get_turns(session_id)}
+
+@app.delete("/api/sessions/{session_id}")
+def reset_session(session_id: str):
+    try:
+        validate_session_id(session_id)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"session_id": session_id, "deleted": memory_store.clear(session_id)}
+
 @app.get("/api/research")
-def conduct_research(topic: str, file_path: str = None):
+def conduct_research(topic: str, file_path: str = None, session_id: str = None):
+    if session_id:
+        try:
+            validate_session_id(session_id)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+
     queue = Queue()
 
     def run_crew():
         global models_loaded, groq_llm_instance
         try:
+            # --- CONVERSATIONAL MEMORY ---
+            # Load this session's prior turns and trim them to a fixed token budget
+            # so follow-up topics keep context without overflowing the prompt.
+            history_prompt = ""
+            if session_id:
+                prior_turns = memory_store.get_turns(session_id)
+                trimmed = trim_history(prior_turns, budget=HISTORY_TOKEN_BUDGET, per_turn_cap=TURN_TOKEN_CAP)
+                history_prompt = build_history_prompt(trimmed)
+                queue.put(json.dumps({"type": "log", "message": (
+                    f"Memory: using {len(trimmed.turns)} of {len(prior_turns)} prior turns "
+                    f"({trimmed.tokens}/{HISTORY_TOKEN_BUDGET} token budget, {trimmed.truncated} shortened)."
+                )}))
+
             queue.put(json.dumps({"type": "log", "message": "Loading AI Dependencies (This takes ~30 seconds on the first run)..."}))
-            
+
             # --- DEEP LAZY IMPORTS ---
             # These massive libraries are only loaded into memory in the background thread!
             from crewai import LLM, Agent, Task, Crew, Process
             from crewai.tools import tool
             from llama_index.core import SimpleDirectoryReader, VectorStoreIndex, StorageContext, Settings
             from llama_index.vector_stores.qdrant import QdrantVectorStore
-            from llama_index.embeddings.cohere import CohereEmbedding
+            # Resolve the optional Cohere integration dynamically so static
+            # analysis does not require that extra package to be installed.
+            from importlib import import_module
+            try:
+                CohereEmbedding = import_module(
+                    "llama_index.embeddings.cohere"
+                ).CohereEmbedding
+            except (ImportError, AttributeError) as exc:
+                raise ImportError(
+                    "Install the Cohere integration with: "
+                    "pip install llama-index-embeddings-cohere"
+                ) from exc
             from llama_index.readers.file import PyMuPDFReader
             from llama_index.postprocessor.cohere_rerank import CohereRerank
             from llama_index.llms.groq import Groq as LlamaIndexGroq
@@ -87,13 +145,16 @@ def conduct_research(topic: str, file_path: str = None):
             def search_internet(query: str) -> str:
                 """Search the internet for the latest information on a given topic."""
                 try:
-                    from langchain_community.tools import DuckDuckGoSearchRun
-                    search = DuckDuckGoSearchRun()
-                    # UPDATED: Truncate tool output to prevent token bloat
-                    return search.run(query)[:2000]
-                except Exception as e:
-                    return f"Search failed. Error: {str(e)}"
+                    from ddgs import DDGS
 
+                    results = DDGS().text(query, max_results=4)
+                    formatted = "\n".join(
+                        f"{r.get('title', '')}: {r.get('body', '')}" for r in results
+                    )
+                    return formatted[:1000] if formatted else "No results found."
+                except Exception as e:
+                    print(f"[search_internet ERROR] {e}")
+                    return f"Search failed. Error: {str(e)}"
             @tool("search_pdf_database")
             def search_pdf_database(query: str) -> str:
                 """Search the uploaded private PDF document for highly specific information."""
@@ -119,12 +180,12 @@ def conduct_research(topic: str, file_path: str = None):
                     model_name="embed-english-v3.0",
                     input_type="search_document"
                 )
-                Settings.llm = LlamaIndexGroq(model="llama-3.3-70b-versatile", api_key=os.environ.get("GROQ_API_KEY"))
+                Settings.llm = LlamaIndexGroq(model="openai/gpt-oss-120b", api_key=os.environ.get("GROQ_API_KEY"))
                 
                 groq_llm_instance = LLM(
-                    model="groq/llama-3.3-70b-versatile",
+                    model="groq/openai/gpt-oss-120b",
                     temperature=0,
-                    max_tokens=4096
+                    max_tokens=1024
                 )
                 models_loaded = True
 
@@ -154,6 +215,8 @@ def conduct_research(topic: str, file_path: str = None):
             else:
                 task_desc = f"Search the web to research: {topic}. Extract key facts. ONLY use the 'search_internet' tool."
 
+            task_desc += history_prompt
+
             researcher = Agent(
                 role='Senior Tech Researcher',
                 goal=f'Analyze data and uncover insights about: {topic}',
@@ -163,7 +226,7 @@ def conduct_research(topic: str, file_path: str = None):
                 memory=False,   
                 tools=agent_tools,
                 llm=groq_llm_instance,
-                max_iter=3, # UPDATED: Added iteration cap here to prevent infinite loops
+                max_iter=2, # UPDATED: Added iteration cap here to prevent infinite loops
                 step_callback=agent_step_callback
             )
 
@@ -230,7 +293,15 @@ def conduct_research(topic: str, file_path: str = None):
             db.add(new_entry)
             db.commit()
             db.close()
-            
+
+            if session_id:
+                try:
+                    memory_store.add_turn(session_id, "user", topic)
+                    memory_store.add_turn(session_id, "assistant", final_text)
+                except Exception as mem_err:
+                    # Memory is best-effort: never fail a finished report because of it.
+                    queue.put(json.dumps({"type": "log", "message": f"Memory save skipped: {mem_err}"}))
+
             queue.put(json.dumps({"type": "complete", "data": final_text}))
             
         except Exception as e:

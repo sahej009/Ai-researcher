@@ -36,6 +36,7 @@ Evaluated using `benchmark_rag.py` over an enterprise semantic distractor corpus
 - **Dynamic Tool Routing:** Agents autonomously decide whether to query live web search (DuckDuckGo) or retrieve private knowledge from local Qdrant collections.
 - **Enterprise SaaS UI:** Built with React, Vite, and Tailwind CSS, featuring a 3-column layout (Navigation, Data Workspace, and Live AI Copilot).
 - **Asynchronous API Bridge:** Engineered with FastAPI and Pydantic to orchestrate multi-agent workflows and stream responses to the client.
+- **Conversational Memory with Token Budgeting:** Pass `session_id` to `/api/research` and follow-up topics ("now compare it with BYD") carry the earlier turns. Turns are stored per session in SQLite and trimmed to a token budget before they reach the prompt: newest turns are kept first, each turn is capped (long reports keep their opening section), and older turns are dropped once the budget is full. Tune with `HISTORY_TOKEN_BUDGET` (default 1500), `TURN_TOKEN_CAP` (default 350) and `MAX_STORED_TURNS` (default 40). Token counts use `tiktoken` (cl100k_base), an approximation of the Llama-3 tokenizer, with a ~4 chars/token fallback. `GET /api/sessions/{id}` shows a session's turns and `DELETE /api/sessions/{id}` resets it.
 
 ---
 

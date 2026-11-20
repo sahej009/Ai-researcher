@@ -23,9 +23,8 @@ import {
   Check,
 } from "lucide-react";
 
-// Pointing directly to your live Render backend!
-const API_URL = "https://ai-researcher-whvn.onrender.com";
-
+const API_URL =
+  import.meta.env.VITE_API_URL || "https://ai-researcher-whvn.onrender.com";
 export default function App() {
   const [topic, setTopic] = useState("");
   const [file, setFile] = useState(null);
@@ -34,6 +33,36 @@ export default function App() {
   const [result, setResult] = useState("");
   const [history, setHistory] = useState([]);
   const [copied, setCopied] = useState(false); // Brought back your copy state!
+
+  // Conversation memory: one session id per browser, kept until "New chat" is pressed.
+  const newSessionId = () => crypto.randomUUID();
+  const [sessionId, setSessionId] = useState(() => {
+    try {
+      let id = localStorage.getItem("research_session_id");
+      if (!id) {
+        id = newSessionId();
+        localStorage.setItem("research_session_id", id);
+      }
+      return id;
+    } catch {
+      return newSessionId();
+    }
+  });
+
+  const startNewChat = async () => {
+    try {
+      await fetch(`${API_URL}/api/sessions/${sessionId}`, { method: "DELETE" });
+    } catch (error) {
+      console.error("Failed to reset session", error);
+    }
+    const id = newSessionId();
+    try {
+      localStorage.setItem("research_session_id", id);
+    } catch {
+      /* storage unavailable: the session id just lives in memory */
+    }
+    setSessionId(id);
+  };
 
   const scrollRef = useRef(null);
 
@@ -108,7 +137,7 @@ export default function App() {
     const encodedTopic = encodeURIComponent(topic);
     const encodedPath = encodeURIComponent(uploadedFilePath);
     const eventSource = new EventSource(
-      `${API_URL}/api/research?topic=${encodedTopic}&file_path=${encodedPath}`,
+      `${API_URL}/api/research?topic=${encodedTopic}&file_path=${encodedPath}&session_id=${encodeURIComponent(sessionId)}`,
     );
 
     eventSource.onmessage = (event) => {
@@ -144,7 +173,14 @@ export default function App() {
   if (!isResearching) {
     return (
       <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-4 relative">
-        <div className="absolute top-6 right-6">
+        <div className="absolute top-6 right-6 flex gap-2">
+          <Button
+            variant="outline"
+            onClick={startNewChat}
+            className="border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+          >
+            New chat
+          </Button>
           <Sheet>
             <SheetTrigger asChild>
               <Button
